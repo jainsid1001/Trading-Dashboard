@@ -12,7 +12,7 @@
       type="font/woff2"
       crossorigin
     />
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=3" />
   </head>
   <body>
     <button id="shade" aria-label="Close sidebar"></button>
@@ -96,6 +96,11 @@
               </button>
             </div>
           </div>
+          <div class="row universe">
+            <button id="assets" data-i="plus">Choose assets</button
+            ><span id="basket"></span
+            ><button id="sample" class="quiet push" data-page="data"></button>
+          </div>
           <div id="metrics"></div>
           <article id="graph">
             <div class="row tools">
@@ -133,6 +138,14 @@
               <div id="cross" hidden></div>
               <div id="tooltip" hidden role="status"></div>
             </div>
+          </article>
+          <article>
+            <div class="row">
+              <h2>Portfolio holdings</h2>
+              <button class="quiet push" data-page="trades">Trade log →</button>
+            </div>
+            <small id="heldAt"></small>
+            <div id="positions"></div>
           </article>
           <div class="split">
             <article>
@@ -189,6 +202,6 @@
       <p role="alert" id="alert"></p>
     </dialog>
     <div id="toast" role="status" hidden></div>
-    <script type="module" src="app.mjs?v=2"></script>
+    <script type="module" src="app.mjs?v=3"></script>
   </body>
 </html>

@@ -1023,3 +1023,98 @@ summary {
     overflow: hidden;
   }
 }
+.universe {
+  margin: -5px 0 17px;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: var(--sub);
+  font-size: 13px;
+}
+#assets,
+#editAssets {
+  color: var(--mint);
+  border-color: var(--wash);
+  background: var(--wash);
+  padding: 7px 10px;
+}
+#assets:hover,
+#editAssets:hover {
+  border-color: var(--mint);
+}
+#sample {
+  color: var(--sub);
+  font-size: 12px;
+  white-space: normal;
+  text-align: left;
+}
+#basket {
+  overflow-wrap: anywhere;
+}
+.builderAssets {
+  margin: 18px 0;
+  padding: 13px;
+  background: var(--bg);
+  border-radius: 9px;
+}
+.builderAssets small,
+.picker > small {
+  margin: 10px 0;
+}
+#matches,
+#holdings {
+  max-height: 165px;
+  overflow: auto;
+  margin: 10px 0 14px;
+}
+#matches button {
+  width: 100%;
+  border: 0;
+  border-radius: 4px;
+  padding: 8px 9px;
+  justify-content: start;
+}
+#matches button small {
+  white-space: normal;
+  text-align: left;
+}
+#matches svg {
+  display: block;
+}
+#holdings input {
+  width: 90px;
+  margin-top: 0;
+  padding: 6px 10px;
+}
+#holdings .row {
+  margin-bottom: 6px;
+}
+#holdings b,
+#matches b {
+  font-size: 13px;
+  font-weight: 600;
+}
+a {
+  color: var(--mint);
+}
+#source {
+  white-space: normal;
+  line-height: 1.25;
+}
+#alert {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .universe {
+    gap: 7px;
+  }
+  .universe #sample {
+    margin: 0;
+    padding-left: 0;
+  }
+  #source {
+    max-width: 120px;
+  }
+  .picker #matches {
+    max-height: 125px;
+  }
+}

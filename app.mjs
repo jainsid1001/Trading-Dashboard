@@ -2,11 +2,14 @@ import {
   example,
   validate,
   simulate,
-  parse,
+  portfolio,
+  allocation,
   fixture,
   interpret,
   rolling,
-} from './engine.mjs'
+} from './engine.mjs?v=3'
+import { catalog } from './catalog.mjs'
+import { snapshot, loadMarket, align, parseBasket } from './market.mjs'
 import { demo, stats, calendar } from './analytics.mjs'
 import { chart, usd, pct, dateLabel, spark } from './chart.mjs'
 
@@ -83,11 +86,20 @@ function handle(fn) {
 function modal(title, html) {
   $('alert').textContent = ''
   $('modalTitle').textContent = title
+  $('content').inert = false
   $('content').innerHTML = html
   decorate($('content'))
   $('modal').showModal()
 }
-const close = () => $('modal').close()
+const close = () => {
+  if ($('modal').open) {
+    generation++
+    $('modal').close()
+  }
+}
+$('modal').oncancel = () => {
+  generation++
+}
 $('close').onclick = close
 $('modal').onclick = (e) => {
   if (e.target !== $('modal')) return
@@ -116,8 +128,9 @@ function upload(accept, fn) {
   input.accept = accept
   input.onchange = handle(async () => {
     const file = input.files[0]
-    if (file.size > 2000000) throw Error('The file must be smaller than 2 MB.')
-    fn(await file.text(), file.name)
+    if (file.size > 50000000)
+      throw Error('The file must be smaller than 50 MB.')
+    await fn(await file.text(), file.name)
   })
   input.click()
 }
@@ -218,6 +231,7 @@ function shortcuts() {
   )
 }
 function navigate(id) {
+  generation++
   close()
   $('dismiss').click()
   if ($('graph').classList.contains('expanded')) $('expand').click()
@@ -267,72 +281,355 @@ function summary(name, r, c) {
     r.trades.length,
   ]
 }
-function run(strategy = active, silent = false) {
-  const c = validate(strategy.c)
-  const next = simulate(dataset, c),
-    base = simulate(dataset, c, true)
-  if (
-    ![next, base].every(
-      (r) =>
-        Number.isFinite(r.cagr) &&
-        r.points.every((p) => Number.isFinite(p.equity) && p.equity > 0),
-    )
+const assetSummary = (c) =>
+  allocation(c)
+    .map((a) => a.symbol + ' ' + a.weight + '%')
+    .join(' · ')
+const tickers = (c) => allocation(c).map((a) => a.symbol)
+const favorites = [
+  'SPY',
+  'QQQ',
+  'DIA',
+  'IWM',
+  'AAPL',
+  'MSFT',
+  'NVDA',
+  'TSLA',
+  'AMZN',
+  'META',
+  'GOOG',
+  'AMD',
+  'GLD',
+  'TLT',
+  'XLF',
+  'XLK',
+]
+const names = {
+  SPY: 'S&P 500',
+  QQQ: 'Nasdaq 100',
+  DIA: 'Dow Jones',
+  IWM: 'Russell 2000',
+  GLD: 'Gold',
+  TLT: 'Long Treasury',
+  AAPL: 'Apple',
+  MSFT: 'Microsoft',
+  NVDA: 'Nvidia',
+  TSLA: 'Tesla',
+  AMZN: 'Amazon',
+  GOOG: 'Alphabet',
+  GOOGL: 'Alphabet',
+  META: 'Meta Platforms',
+  AMD: 'Advanced Micro Devices',
+  JPM: 'JPMorgan',
+  XOM: 'Exxon Mobil',
+  XLF: 'Financials',
+  XLK: 'Technology',
+  'BRK-B': 'Berkshire Hathaway',
+}
+let imported,
+  coverage = [],
+  generation = 0
+function picker(c, apply, local = false) {
+  const available = local ? [...imported.series.keys()] : [...catalog.keys()]
+  const selected = allocation(c)
+    .filter((a) => available.includes(a.symbol))
+    .map((a) => ({ ...a }))
+  modal(
+    local ? 'Imported assets' : 'US stocks & ETFs',
+    '<div class="picker"><p>' +
+      (local
+        ? 'From your CSV'
+        : available.length.toLocaleString('en-US') +
+          ' tickers · Daily history from 1995 where available') +
+      '. SPY is always the benchmark. Only the first half of shared history is tested.</p>' +
+      '<input id="find" aria-label="Search ticker" placeholder="Search ticker, e.g. AAPL" autocomplete="off" maxlength="24"><div id="matches"></div>' +
+      '<div class="row"><h3>Portfolio weights</h3><button class="quiet push" id="equal">Equal weight</button></div><div id="holdings"></div>' +
+      '<div class="row"><b id="total"></b><button class="primary push" id="applyAssets">' +
+      (apply ? 'Apply assets' : 'Run backtest') +
+      '</button></div><small>Adding or removing a symbol resets weights equally. Each rule applies to its own share of the portfolio.</small></div>',
   )
-    throw Error('Check the price scale and date range.')
-  active = strategy
-  result = next
-  spy = base
-  const points = result.points
-  paths = [stats(points, c.capital), stats(spy.points, c.capital)]
-  const record = {
-    name: active.name,
-    time: new Date().toISOString(),
-    sourceId,
-    source: sourceName,
-    config: c,
-    start: points[0].date,
-    end: points.at(-1).date,
-    count: points.length,
-    engine: 1,
-    summary: summary(active.name, result, c),
-    benchmark: summary('SPY', spy, c),
-  }
-  runs = [record, ...runs.slice(0, 9)]
-  draft = undefined
-  navigate('overview')
-  $('source').textContent =
-    sourceId === 'fixture-v1'
-      ? 'Original demo'
-      : sourceId === 'demo-v2'
-        ? 'Synthetic data'
-        : 'Unverified CSV'
-  $('name').textContent = active.name
-  $('dates').innerHTML =
-    icon('calendar-days') +
-    dateLabel(record.start) +
-    ' – ' +
-    dateLabel(record.end)
-  $('count').textContent = points.length.toLocaleString('en-US') + ' sessions'
-  shortcuts()
-  metrics()
-  updateChart(...paths, points)
-  heatmap()
-  $('details').innerHTML =
-    '<div><dt>Asset</dt><dd>SPY</dd></div>' + list(parameters(c))
-  if (!silent)
-    toast(
-      next.trades.length
-        ? 'Backtest complete · ' + next.trades.length + ' trades'
-        : 'No trades. Check the lookback and target weights.',
+  const input = $('find')
+  function equal() {
+    const n = selected.length
+    selected.forEach(
+      (a, i) =>
+        (a.weight = (Math.floor(10000 / n) + (i < 10000 % n ? 1 : 0)) / 100),
     )
+    render()
+  }
+  function total() {
+    const sum = selected.reduce((v, p) => v + Math.round(p.weight * 100), 0)
+    $('total').textContent = 'Total ' + (sum / 100).toFixed(2) + '%'
+    $('total').className = sum === 10000 ? 'pos' : 'neg'
+  }
+  function render() {
+    $('alert').textContent = ''
+    $('holdings').replaceChildren()
+    selected.forEach((a, i) => {
+      const block = document.createElement('div')
+      block.className = 'row'
+      block.innerHTML =
+        '<b>' +
+        a.symbol +
+        '</b><input class="push" aria-label="' +
+        a.symbol +
+        ' weight" type="number" step=".01" min=".01" max="100" value="' +
+        a.weight +
+        '">%<button class="icon" aria-label="Remove ' +
+        a.symbol +
+        '">' +
+        icon('x') +
+        '</button>'
+      block.querySelector('input').oninput = (e) => {
+        a.weight = e.target.valueAsNumber
+        total()
+      }
+      block.querySelector('button').onclick = () => {
+        selected.splice(i, 1)
+        equal()
+      }
+      $('holdings').append(block)
+    })
+    total()
+    suggest()
+  }
+  function suggest() {
+    const q = input.value.trim().toUpperCase().replace('BRK.', 'BRK-')
+    const symbols = q
+      ? available
+          .filter((s) => s.startsWith(q) || names[s]?.toUpperCase().includes(q))
+          .sort(
+            (a, b) =>
+              Number(b === q) - Number(a === q) ||
+              a.length - b.length ||
+              a.localeCompare(b),
+          )
+      : local
+        ? available
+        : favorites
+    $('matches').replaceChildren()
+    if (!symbols.length)
+      $('matches').textContent =
+        'No match. Import adjusted prices in Data manager.'
+    for (const s of symbols.slice(0, 40)) {
+      const b = document.createElement('button')
+      b.disabled = selected.some((a) => a.symbol === s)
+      b.innerHTML =
+        '<b>' +
+        s +
+        '</b><small>' +
+        (names[s] || (!local && catalog.get(s) === 'macro' ? 'ETF' : '')) +
+        '</small><span class="push">' +
+        icon(b.disabled ? 'check' : 'plus') +
+        '</span>'
+      b.onclick = () => {
+        selected.push({ symbol: s })
+        input.value = ''
+        equal()
+        $('holdings').scrollTop = $('holdings').scrollHeight
+        input.focus()
+      }
+      $('matches').append(b)
+    }
+  }
+  input.oninput = suggest
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') $('matches').querySelector('button')?.click()
+  }
+  $('equal').onclick = equal
+  $('applyAssets').onclick = handle(async () => {
+    const config = validate({
+      ...c,
+      assets: selected.map((a) => ({ ...a })),
+      market: local ? imported.id : snapshot,
+    })
+    if (apply) {
+      close()
+      apply(config)
+    } else await run({ name: active.name.replace(/^SPY /, ''), c: config })
+  })
+  render()
+  input.focus()
+}
+$('assets').onclick = () => picker(active.c, null, sourceId === imported?.id)
+async function run(strategy = active, silent = false, override) {
+  const request = ++generation
   try {
-    localStorage.setItem('runs', JSON.stringify([...read('runs', []), record]))
-  } catch {
-    toast('Storage full. This run is available for this session only.')
+    const c = validate(strategy.c)
+    const symbols = tickers(c)
+    const id = override?.id ?? c.market ?? sourceId
+    let data = override?.data ?? dataset
+    let name = override?.name ?? sourceName
+    let series
+    if (id === snapshot) {
+      const go = $('modal').open && $('applyAssets')
+      if (go) {
+        $('content').inert = true
+        go.disabled = true
+        go.textContent = 'Loading prices…'
+      } else if (!silent) toast('Loading daily prices…')
+      series = await loadMarket(symbols)
+      name = 'US archive · unverified'
+    } else if (id === imported?.id) {
+      series = imported.series
+      name = 'Unverified CSV'
+    } else {
+      if (
+        (id !== sourceId && !override) ||
+        !['demo-v2', 'fixture-v1'].includes(id)
+      )
+        throw Error(
+          'Reload your original CSV and reselect the imported assets.',
+        )
+      if (symbols.some((s) => s !== 'SPY'))
+        throw Error('Choose historical assets for this ticker.')
+      series = new Map([['SPY', data]])
+    }
+    if (request !== generation) return
+    const sample = align(series, symbols)
+    data = sample.benchmark
+    const next = portfolio(sample.assets, c),
+      base = simulate(data, c, true)
+    if (
+      ![next, base].every(
+        (r) =>
+          Number.isFinite(r.cagr) &&
+          r.points.every((p) => Number.isFinite(p.equity) && p.equity > 0),
+      )
+    )
+      throw Error('Check the price scale and date range.')
+    if (
+      id !== sourceId ||
+      dataset[0].date !== data[0].date ||
+      dataset.at(-1).date !== data.at(-1).date
+    )
+      runs = []
+    sourceId = id
+    sourceName = name
+    dataset = data
+    coverage = sample.coverage
+    active = strategy
+    result = next
+    spy = base
+    const points = result.points
+    paths = [stats(points, c.capital), stats(spy.points, c.capital)]
+    const record = {
+      name: active.name,
+      time: new Date().toISOString(),
+      sourceId,
+      source: sourceName,
+      config: c,
+      start: points[0].date,
+      end: points.at(-1).date,
+      count: points.length,
+      engine: 2,
+      coverage,
+      summary: summary(active.name, result, c),
+      benchmark: summary('SPY', spy, c),
+    }
+    runs = [record, ...runs.slice(0, 9)]
+    draft = undefined
+    navigate('overview')
+    $('source').textContent =
+      sourceId === 'fixture-v1'
+        ? 'Original demo'
+        : sourceId === 'demo-v2'
+          ? 'Synthetic data'
+          : sourceId === snapshot
+            ? 'US history · unverified'
+            : 'Unverified CSV'
+    $('basket').textContent = assetSummary(c)
+    $('sample').textContent =
+      sourceId === snapshot || sourceId === imported?.id
+        ? 'Loaded ' +
+          data[0].date +
+          ' – ' +
+          data.at(-1).date +
+          ' · Development only'
+        : 'Use historical prices →'
+    $('sample').onclick = (e) => {
+      if (sourceId === 'demo-v2' || sourceId === 'fixture-v1') {
+        e.stopPropagation()
+        picker(c)
+      }
+    }
+    $('name').textContent = active.name
+    $('dates').innerHTML =
+      icon('calendar-days') +
+      dateLabel(record.start) +
+      ' – ' +
+      dateLabel(record.end)
+    $('count').textContent = points.length.toLocaleString('en-US') + ' sessions'
+    shortcuts()
+    metrics()
+    const last = points.at(-1)
+    $('heldAt').textContent =
+      'At the last development close · ' +
+      dateLabel(last.date) +
+      ' · Adjusted prices and fractional units'
+    const holdings = allocation(c).map(({ symbol, weight }, k) => {
+      const close = sample.assets[k][points.length - 1].close
+      const units = last.units[k],
+        value = units * close
+      return [
+        symbol,
+        weight + '%',
+        val(close),
+        units.toFixed(4),
+        usd(value),
+        ((value / last.equity) * 100).toFixed(2) + '%',
+      ]
+    })
+    holdings.push([
+      'Cash',
+      '—',
+      '—',
+      '—',
+      usd(last.cash),
+      ((100 * last.cash) / last.equity).toFixed(2) + '%',
+    ])
+    $('positions').innerHTML = rows(
+      [
+        'Asset',
+        'Base weight',
+        'Close · USD',
+        'Units',
+        'Value',
+        'Actual weight',
+      ],
+      holdings,
+    )
+    updateChart(...paths, points)
+    heatmap()
+    $('details').innerHTML = list(parameters(c))
+    if (!silent)
+      toast(
+        next.trades.length
+          ? 'Backtest complete · ' + next.trades.length + ' trades'
+          : 'No trades. Check the lookback and target weights.',
+      )
+    try {
+      localStorage.setItem(
+        'runs',
+        JSON.stringify([...read('runs', []), record]),
+      )
+    } catch {
+      toast('Storage full. This run is available for this session only.')
+    }
+  } catch (error) {
+    if (request === generation) report(error)
+  } finally {
+    const go = $('applyAssets')
+    if (go && request === generation) {
+      $('content').inert = false
+      go.disabled = false
+      go.textContent = 'Run backtest'
+    }
   }
 }
 function parameters(c) {
   return {
+    Assets: assetSummary(c),
     Signal:
       c.indicator === 'Always'
         ? 'Fixed allocation'
@@ -340,7 +637,7 @@ function parameters(c) {
           '-session ' +
           (c.indicator === 'Momentum' ? 'momentum' : 'SMA'),
     Rebalance: c.frequency,
-    'SPY weight':
+    'Exposure per asset':
       c.on + '%' + (c.indicator === 'Always' ? '' : ' / ' + c.off + '%'),
     'Initial capital': usd(c.capital),
     'Cost per side': c.cost + ' bps',
@@ -479,6 +776,8 @@ $('run').onclick = () => {
     '<p>' +
       escape(name) +
       ' · ' +
+      escape(assetSummary(c)) +
+      ' · ' +
       escape(sourceName) +
       '</p><form id="quick"><label>Capital · USD<input id="capital" type="number" min="1" max="10000000000" required value="' +
       c.capital +
@@ -523,7 +822,10 @@ $('export').onclick = () => {
       download(
         'portfolio.csv',
         [
-          'source,date,equity,spy,drawdown,cash,units',
+          'source,date,equity,spy,drawdown,cash,' +
+            tickers(active.c)
+              .map((s) => s + '_units')
+              .join(','),
           ...result.points.map((p, i) =>
             [
               sourceId,
@@ -532,7 +834,7 @@ $('export').onclick = () => {
               spy.points[i].equity,
               p.drawdown,
               p.cash,
-              p.units,
+              ...p.units,
             ].join(','),
           ),
         ].join('\n'),
@@ -552,7 +854,7 @@ $('export').onclick = () => {
 $('help').onclick = () =>
   modal(
     'Workspace guide',
-    '<p>Choose a strategy to run it. Use Strategy builder to change rules and save your own versions. Compare shows the latest runs on the current dataset.</p><p>Hover or use arrow keys on the chart. Click a legend item to isolate one series. The time buttons zoom the chart only.</p><p>Demo prices are synthetic. Analysis uses only the first half of each file. Saved versions and run history stay in this browser.</p><button data-page="data">Manage data →</button>',
+    '<p>Choose a strategy to run it. Use Strategy builder to change rules and save your own versions. Compare shows the latest runs on the current dataset.</p><p>Hover or use arrow keys on the chart. Click a legend item to isolate one series. The time buttons zoom the chart only.</p><p>Choose assets loads historical prices. Demo prices are synthetic. Analysis uses only the first half of the shared sample. Saved versions and run history stay in this browser.</p><button data-page="data">Manage data →</button>',
   )
 function edit(strategy) {
   draft = { ...strategy }
@@ -579,10 +881,11 @@ function builder() {
     '"></label>'
   heading(
     'Strategy builder',
-    'Define SPY exposure and rebalance at the next market open.',
+    'Set a target for each asset and rebalance at the next market open.',
     '<button id="import" data-i="file-up">Import rules</button><button id="rules" data-i="file-down">Export rules</button>',
     `<div class="split"><article><form id="editor">
  <h2>Trading rules</h2>
+ <div class="builderAssets"><h3 id="weights"></h3><small id="marketLabel"></small><div class="actions"><button type="button" id="editAssets" data-i="plus">Choose assets</button><button type="button" id="localAssets">From CSV</button></div></div>
  <label>Strategy name<input name="label" required maxlength="48"></label>
  <div class="pair"><label>Signal<select name="indicator"><option value="SMA">Close above SMA</option><option value="Momentum">Positive momentum</option><option value="Always">Fixed allocation</option></select></label>
  ${num('days', 'Lookback · sessions', 1, 500)}</div>
@@ -592,22 +895,42 @@ function builder() {
  <p role="alert" id="error"></p>
  <div class="actions" style="margin-top:18px"><button id="save" type="button" data-i="bookmark">Save as new</button><button class="primary" data-i="play">Run backtest</button></div>
  </form></article><div><article><h2>Rule preview</h2><p id="preview"></p><small>Fractional units · Pretax · Cash earns 0%. Includes fees on both purchases and sales. No forced sale at the end.</small></article>
- <article><h2>Sentence builder</h2><p>Change the values in this SMA template. Choose daily, weekly or monthly.</p>
- <label>Rule<textarea rows="4" id="sentence">If SPY above 100 day SMA invest 100% else 0% monthly</textarea></label>
+ <article><h2>Sentence builder</h2><p>Use “each asset” for a portfolio. Choose daily, weekly or monthly.</p>
+ <label>Rule<textarea rows="4" id="sentence">If each asset above 100 day SMA invest 100% else 0% monthly</textarea></label>
  <button id="translate">Apply to editor</button></article></div></div>`,
   )
   const form = $('editor'),
     field = (k) => form.elements.namedItem(k)
+  let assets = allocation(current.c),
+    market = current.c.market
   const config = () =>
-    validate(
-      Object.fromEntries(
+    validate({
+      assets,
+      market,
+      ...Object.fromEntries(
         Object.entries(example).map(([k, v]) => [
           k,
           typeof v === 'number' ? field(k).valueAsNumber : field(k).value,
         ]),
       ),
-    )
+    })
+  function selectAssets(next) {
+    assets = next.assets
+    market = next.market
+    update()
+  }
+  $('editAssets').onclick = () => picker({ ...current.c, assets }, selectAssets)
+  $('localAssets').hidden = !imported
+  $('localAssets').onclick = () =>
+    picker({ ...current.c, assets }, selectAssets, true)
   function update() {
+    $('weights').textContent = assetSummary({ assets })
+    $('marketLabel').textContent =
+      (market ?? sourceId) === snapshot
+        ? 'US historical prices · SPY benchmark'
+        : market
+          ? 'Imported CSV'
+          : sourceName
     const fixed = field('indicator').value === 'Always'
     field('days').disabled = field('off').disabled = fixed
     if (fixed) {
@@ -623,12 +946,12 @@ function builder() {
           : 'the previous ' + c.days + '-session return is positive'
       $('preview').textContent =
         (fixed
-          ? 'Start at ' + c.on + '% SPY.'
+          ? 'Start at ' + c.on + '% of each asset allocation.'
           : 'Hold cash for ' +
             (c.days + 1) +
             ' sessions. Invest ' +
             c.on +
-            '% in SPY if ' +
+            '% of each allocation if ' +
             condition +
             ', otherwise ' +
             c.off +
@@ -653,8 +976,15 @@ function builder() {
     return { name, c: config() }
   }
   $('translate').onclick = handle(() => {
+    if (
+      /^if SPY /i.test($('sentence').value.trim()) &&
+      assetSummary({ assets }) !== 'SPY 100%'
+    )
+      throw Error('Use “If each asset above …” for non-SPY portfolios.')
     const { days, on, off, frequency, indicator } = interpret(
-      $('sentence').value,
+      $('sentence')
+        .value.trim()
+        .replace(/^if each asset /i, 'If SPY '),
     )
     fill({ ...config(), days, on, off, frequency, indicator })
     toast('Rule applied to the editor')
@@ -691,6 +1021,8 @@ function library() {
       '</h3><small>' +
       (i < presets.length ? 'Template' : 'Saved') +
       ' · ' +
+      escape(assetSummary(v.c)) +
+      ' · ' +
       escape(parameters(v.c).Signal) +
       ' · ' +
       escape(v.c.frequency) +
@@ -716,12 +1048,13 @@ function trades() {
     '<article><h2>Executed trades</h2>' +
       (ts.length
         ? rows(
-            ['Date', 'Side', 'Adjusted open', 'Units', 'Value', 'Fee'],
+            ['Date', 'Asset', 'Side', 'Adjusted open', 'Units', 'Value', 'Fee'],
             ts
               .slice()
               .reverse()
               .map((t) => [
                 t.date,
+                t.symbol,
                 t.amount > 0
                   ? '<span class="pos">Buy</span>'
                   : '<span class="neg">Sell</span>',
@@ -740,9 +1073,9 @@ function tradeFile() {
   download(
     'trades.csv',
     [
-      'source,date,open,signed_usd,fee',
+      'source,date,symbol,open,signed_usd,fee',
       ...result.trades.map((t) =>
-        [sourceId, t.date, t.open, t.amount, t.charge].join(','),
+        [sourceId, t.date, t.symbol, t.open, t.amount, t.charge].join(','),
       ),
     ].join('\n'),
   )
@@ -750,12 +1083,13 @@ function tradeFile() {
 function compare() {
   heading(
     'Compare runs',
-    'Last ten runs on this dataset. The SPY benchmark uses the latest run’s capital and fees.',
+    'Last ten runs on this source and date range. The SPY benchmark uses the latest run’s capital and fees.',
     '<button data-page="library" data-i="plus">Choose strategy</button>',
     '<article><h2>Net performance</h2>' +
       rows(
         [
           'Strategy',
+          'Assets',
           'Capital',
           'Return',
           'CAGR',
@@ -766,6 +1100,7 @@ function compare() {
         [
           [
             'SPY Buy & Hold',
+            'SPY',
             usd(active.c.capital),
             ...runs[0].benchmark.slice(1),
           ],
@@ -777,6 +1112,7 @@ function compare() {
               ' · #' +
               (runs.length - i) +
               '</button>',
+            escape(assetSummary(r.config)),
             usd(r.config.capital),
             ...r.summary.slice(1),
           ]),
@@ -802,7 +1138,7 @@ function history() {
   const log = read('runs', []).reverse()
   heading(
     'Run history',
-    'Stored locally in this browser. Opening a rule uses the current dataset.',
+    'Stored in this browser. Reimport the matching CSV to reopen a file-based portfolio.',
     '<button id="registry" data-i="download">Export JSON</button>',
     '<article><h2>Backtests</h2>' +
       rows(
@@ -814,7 +1150,7 @@ function history() {
             escape(r.name || r.summary[0]) +
             '</button>',
           new Date(r.time).toLocaleString(),
-          escape(r.source),
+          escape(r.source) + ' · ' + escape(assetSummary(r.config)),
           escape(r.start),
           escape(r.end),
           ...r.summary.slice(1, 3).map(escape),
@@ -858,40 +1194,70 @@ function horizons() {
       '</article>',
   )
 }
-function reset(data, id, name) {
-  const previous = [dataset, sourceId, sourceName, runs]
-  dataset = data
-  sourceId = id
-  sourceName = name
-  runs = []
-  try {
-    run()
-  } catch (e) {
-    ;[dataset, sourceId, sourceName, runs] = previous
-    throw e
-  }
-}
 function manager() {
   heading(
     'Data manager',
-    'Files are processed in your browser. Loading data reruns the current strategy and resets the comparison table.',
+    'Each run uses real or simulated data exclusively. The comparison table resets when dates or sources change.',
     '',
-    '<div class="split"><article><h2>SPY total-return data</h2><p>Import a CSV with the header <code>date,open,close</code> and at least eight sessions in ascending order. Use YYYY-MM-DD dates and positive USD prices adjusted consistently for splits and distributions. Maximum 2 MB.</p><button class="primary" data-i="file-up" id="csv">Import CSV</button><p>Check the calendar and adjustments independently. Imported prices are unverified. Keep the full sample fixed to protect reserved periods.</p><h2>Simulated examples</h2><p>Synthetic weekday prices for testing the interface. These paths do not represent actual SPY returns.</p><div class="actions"><button id="demo">2025 demo</button><button id="original">Original demo</button></div></article><article><h2>Current sample</h2><dl>' +
-      list({
-        Source: sourceName,
-        Sessions: dataset.length,
-        Development: result.points.length,
-        Validation: 'Excluded',
-        Holdout: 'Excluded',
-      }) +
-      '</dl><p>Calculations use the first half of the file only. The remaining two quarters stay out of all results.</p></article></div>',
+    '<article><div class="row"><h2>US stocks & ETFs</h2><button class="primary push" id="market">Choose assets</button></div><p>Daily history from January 1995 where available. The ' +
+      catalog.size.toLocaleString('en-US') +
+      '-symbol catalog is a set of public snapshots, not a complete record of US listings. Ticker reuse, missing delistings and survivorship bias can affect results. No live quotes or independent calendar verification.</p>' +
+      '<h3>' +
+      escape(sourceName) +
+      '</h3>' +
+      rows(
+        ['Symbol', 'First session', 'Last session', 'Rows'],
+        coverage.map((v) => [v.symbol, v.first, v.last, v.count]),
+      ) +
+      '<p>Common history · ' +
+      dataset[0].date +
+      ' to ' +
+      dataset.at(-1).date +
+      ' · ' +
+      dataset.length +
+      ' sessions. Performance uses only the first ' +
+      result.points.length +
+      ' sessions. Changing the asset mix may change the common window and split dates. Separate runs can overlap and are exploratory.</p>' +
+      '<details><summary>Sources and adjustments</summary><p>Prices load directly from pinned public snapshots on GitHub. The selected symbols are sent to GitHub. Strategy rules and weights stay in your browser. Yahoo Finance data via <a href="https://github.com/feelfreeze-png/tech-prices">tech-prices</a> for ETFs, <a href="https://github.com/eshaanmattoo/us_stocks">us_stocks</a> for adjusted equities, and <a href="https://github.com/jiaren19/market-data">market-data</a> for additional names from 2015. For unadjusted opens we apply the same-day adjusted close / close ratio. We reject internal gaps against SPY and never extend prices back before available history.</p></details></article>' +
+      '<div class="split"><article><h2>Import your own prices</h2><p>Upload a CSV with header <code>symbol,date,open,close</code> including SPY and each ticker. Use uppercase symbols, ascending ISO dates per asset and split- and dividend-adjusted USD prices. Minimum eight shared sessions. A SPY-only file can omit symbol. Maximum 50 MB.</p><button id="csv" data-i="file-up">Import CSV</button></article>' +
+      '<article><h2>Simulated examples</h2><p>Return to a SPY-only test with simulated weekday prices.</p><div class="actions"><button id="demo">2025 demo</button><button id="original">Original demo</button></div></article></div>',
   )
+  $('market').onclick = () => picker(active.c)
   $('csv').onclick = () =>
-    upload('.csv', (text) =>
-      reset(parse(text), crypto.randomUUID(), 'Unverified CSV'),
-    )
-  $('demo').onclick = () => reset(demo(), 'demo-v2', 'Synthetic data')
-  $('original').onclick = () => reset(fixture(), 'fixture-v1', 'Original demo')
+    upload('.csv', async (text) => {
+      const series = parseBasket(text)
+      const hash = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(text),
+      )
+      imported = {
+        series,
+        id:
+          'csv-' +
+          Array.from(new Uint8Array(hash), (v) =>
+            v.toString(16).padStart(2, '0'),
+          ).join(''),
+      }
+      if (active.c.market === imported.id) return run(active)
+      if (series.size === 1)
+        return run({
+          name: active.name,
+          c: { ...active.c, market: imported.id, assets: undefined },
+        })
+      picker(active.c, null, true)
+    })
+  $('demo').onclick = () =>
+    run(presets[0], false, {
+      data: demo(),
+      id: 'demo-v2',
+      name: 'Synthetic data',
+    })
+  $('original').onclick = () =>
+    run(presets[0], false, {
+      data: fixture(),
+      id: 'fixture-v1',
+      name: 'Original demo',
+    })
 }
 function settings() {
   heading(
@@ -917,4 +1283,24 @@ function settings() {
     toast('Preferences saved')
   })
 }
-run(active, true)
+async function start() {
+  if (new URLSearchParams(location.search).get('demo') === '1')
+    return run(active, true)
+  $('overview').hidden = true
+  $('sidebar').inert = true
+  $('work').inert = true
+  $('secondary').hidden = false
+  $('secondary').innerHTML =
+    '<p role="status">Loading daily SPY history from 1995…</p>'
+  $('source').textContent = 'Loading prices'
+  await run(active, true, { id: snapshot })
+  if (!result) {
+    await run(active, true)
+    toast(
+      'Historical data unavailable. Showing the synthetic demo. Retry in Choose assets.',
+    )
+  }
+  $('sidebar').inert = false
+  $('work').inert = false
+}
+start()
