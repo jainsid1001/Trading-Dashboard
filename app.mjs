@@ -3,13 +3,15 @@ import {
   validate,
   simulate,
   portfolio,
+  rankAt,
   allocation,
   fixture,
   interpret,
   rolling,
-} from './engine.mjs?v=3'
+} from './engine.mjs?v=4'
 import { catalog } from './catalog.mjs'
-import { snapshot, loadMarket, align, parseBasket } from './market.mjs'
+import { snapshot, loadMarket, align, parseBasket } from './market.mjs?v=4'
+import { indexHistory } from './members.mjs'
 import { demo, stats, calendar } from './analytics.mjs'
 import { chart, usd, pct, dateLabel, spark } from './chart.mjs'
 
@@ -40,8 +42,26 @@ const pages = {
   data: ['Data manager', 'database'],
   settings: ['Settings', 'settings'],
 }
+const indexNames = { NDX: 'Nasdaq-100', SP500: 'S&P 500' }
+const indexed = (c) => c.indicator === 'Rank' && c.universe !== 'custom'
+const sectors = 'XLB XLE XLF XLI XLK XLP XLU XLV XLY'
+  .split(' ')
+  .map((symbol, i) => ({ symbol, weight: i ? 11.11 : 11.12 }))
 const presets = [
   { name: 'SMA Trend Following', c: example },
+  {
+    name: 'Top performers',
+    c: {
+      ...example,
+      indicator: 'Rank',
+      universe: 'NDX',
+      market: snapshot,
+      days: 126,
+      skip: 0,
+      top: 10,
+      positive: true,
+    },
+  },
   {
     name: 'SPY Momentum',
     c: {
@@ -92,12 +112,14 @@ function modal(title, html) {
   $('modal').showModal()
 }
 const close = () => {
+  loading?.abort()
   if ($('modal').open) {
     generation++
     $('modal').close()
   }
 }
 $('modal').oncancel = () => {
+  loading?.abort()
   generation++
 }
 $('close').onclick = close
@@ -282,9 +304,13 @@ function summary(name, r, c) {
   ]
 }
 const assetSummary = (c) =>
-  allocation(c)
-    .map((a) => a.symbol + ' ' + a.weight + '%')
-    .join(' · ')
+  indexed(c)
+    ? indexNames[c.universe] + ' · available members'
+    : c.indicator === 'Rank'
+      ? tickers(c).join(' · ')
+      : allocation(c)
+          .map((a) => a.symbol + ' ' + a.weight + '%')
+          .join(' · ')
 const tickers = (c) => allocation(c).map((a) => a.symbol)
 const favorites = [
   'SPY',
@@ -329,7 +355,12 @@ const names = {
 let imported,
   coverage = [],
   generation = 0
+function allocationCheck(c) {
+  allocation(c)
+  return c
+}
 function picker(c, apply, local = false) {
+  const ranking = c.indicator === 'Rank'
   const available = local ? [...imported.series.keys()] : [...catalog.keys()]
   const selected = allocation(c)
     .filter((a) => available.includes(a.symbol))
@@ -348,6 +379,12 @@ function picker(c, apply, local = false) {
       (apply ? 'Apply assets' : 'Run backtest') +
       '</button></div><small>Adding or removing a symbol resets weights equally. Each rule applies to its own share of the portfolio.</small></div>',
   )
+  if (ranking) {
+    $('equal').hidden = true
+    $('equal').previousElementSibling.textContent = 'Ranking candidates'
+    $('content').querySelector('.picker>small').textContent =
+      'Winners share the invested amount equally. Candidate weights are ignored.'
+  }
   const input = $('find')
   function equal() {
     const n = selected.length
@@ -358,6 +395,10 @@ function picker(c, apply, local = false) {
     render()
   }
   function total() {
+    if (ranking) {
+      $('total').textContent = selected.length + ' candidates'
+      return
+    }
     const sum = selected.reduce((v, p) => v + Math.round(p.weight * 100), 0)
     $('total').textContent = 'Total ' + (sum / 100).toFixed(2) + '%'
     $('total').className = sum === 10000 ? 'pos' : 'neg'
@@ -380,6 +421,11 @@ function picker(c, apply, local = false) {
         '">' +
         icon('x') +
         '</button>'
+      if (ranking) {
+        block.querySelector('input').hidden = true
+        block.querySelector('input').nextSibling.textContent = ''
+        block.querySelector('button').classList.add('push')
+      }
       block.querySelector('input').oninput = (e) => {
         a.weight = e.target.valueAsNumber
         total()
@@ -438,7 +484,7 @@ function picker(c, apply, local = false) {
   }
   $('equal').onclick = equal
   $('applyAssets').onclick = handle(async () => {
-    const config = validate({
+    const config = (apply ? allocationCheck : validate)({
       ...c,
       assets: selected.map((a) => ({ ...a })),
       market: local ? imported.id : snapshot,
@@ -451,17 +497,181 @@ function picker(c, apply, local = false) {
   render()
   input.focus()
 }
-$('assets').onclick = () => picker(active.c, null, sourceId === imported?.id)
+$('assets').onclick = () =>
+  indexed(active.c)
+    ? edit(active)
+    : picker(active.c, null, sourceId === imported?.id)
+$('momentum').onclick = () =>
+  edit(
+    active.c.indicator === 'Rank'
+      ? active
+      : {
+          name: 'Momentum rotation',
+          c:
+            allocation(active.c).length > 1
+              ? {
+                  ...active.c,
+                  indicator: 'Rank',
+                  universe: 'custom',
+                  top: Math.min(3, allocation(active.c).length - 1),
+                  skip: 0,
+                  positive: true,
+                  days: 126,
+                  on: 100,
+                  off: 0,
+                }
+              : presets[1].c,
+        },
+  )
+let loading
+function showLeaders(c, sample, r) {
+  const box = $('leaders')
+  box.hidden = c.indicator !== 'Rank'
+  box.replaceChildren()
+  if (box.hidden) return
+  const total = r.selections.length
+  box.innerHTML =
+    '<div class="row"><h2>Momentum leaders</h2><button id="exportLeaders" class="quiet push">' +
+    icon('download') +
+    'Selections CSV</button></div>' +
+    '<div class="row leaderBar"><label>Rebalance <select id="rotation" aria-label="Rebalance date"></select></label><button id="older" class="icon" aria-label="Earlier rebalance">←</button><button id="newer" class="icon" aria-label="Later rebalance">→</button><button class="push" id="more"></button></div>' +
+    '<p id="basis"></p><div id="rankTable"></div><small id="ruleNote"></small>'
+  const select = $('rotation')
+  let full = false
+  for (let i = total - 1; i >= 0; i--)
+    select.add(new Option(r.selections[i].date, i))
+  function refresh() {
+    const j = Number(select.value),
+      s = r.selections[j]
+    $('older').disabled = j === 0
+    $('newer').disabled = j === total - 1
+    const { ranked } = rankAt(sample.assets, r.symbols, c, s.i)
+    const selected = new Set(s.leaders.map((a) => a.symbol))
+    $('more').textContent = full
+      ? 'Winners only'
+      : 'All ranks (' + s.count + ')'
+    $('basis').textContent =
+      'Returns from ' +
+      dateLabel(s.from) +
+      ' to ' +
+      dateLabel(s.to) +
+      ' · ' +
+      s.count +
+      ' eligible · ' +
+      s.leaders.length +
+      ' selected · ' +
+      (100 - (s.leaders.length * c.on) / c.top).toFixed(2) +
+      '% cash target'
+    const table = full ? ranked : s.leaders
+    $('rankTable').innerHTML = table.length
+      ? rows(
+          ['Rank', 'Ticker', 'Trailing return', 'Target weight'],
+          table.map(({ symbol, score }, i) => [
+            i + 1,
+            '<b>' + symbol + '</b>',
+            '<span class="' +
+              (score < 0 ? 'neg' : 'pos') +
+              '">' +
+              pct(score) +
+              '</span>',
+            selected.has(symbol) ? (c.on / c.top).toFixed(2) + '%' : '—',
+          ]),
+        )
+      : '<p>No qualifying stocks or funds. The strategy holds cash.</p>'
+    $('ruleNote').textContent =
+      'Signals at the ' +
+      s.signal +
+      ' close. Trades at the ' +
+      s.date +
+      ' open. ' +
+      (sample.absent
+        ? 'Membership is estimated from dated index records. Missing histories can bias results.'
+        : 'Only your selected tickers compete.')
+  }
+  select.onchange = refresh
+  $('older').onclick = () => {
+    select.selectedIndex++
+    refresh()
+  }
+  $('newer').onclick = () => {
+    select.selectedIndex--
+    refresh()
+  }
+  $('more').onclick = () => {
+    full = !full
+    refresh()
+  }
+  $('exportLeaders').onclick = () =>
+    download(
+      'momentum-selections.csv',
+      [
+        'source,execution,signal,start,end,eligible,rank,symbol,trailing_return,target_fraction',
+        ...r.selections.flatMap((s) =>
+          (s.leaders.length ? s.leaders : [null]).map((v, i) =>
+            [
+              sourceId,
+              s.date,
+              s.signal,
+              s.from,
+              s.to,
+              s.count,
+              v ? i + 1 : '',
+              v?.symbol ?? 'CASH',
+              v?.score ?? '',
+              v ? c.on / (100 * c.top) : 1,
+            ].join(','),
+          ),
+        ),
+      ].join('\n'),
+    )
+  refresh()
+  if (sample.absent) {
+    const info = document.createElement('details')
+    info.innerHTML =
+      '<summary>Incomplete coverage · ' +
+      sample.absent.length +
+      ' historical symbols unavailable</summary><p>' +
+      escape(sample.absent.join(', ')) +
+      '</p><small>Only members with prices and enough history can rank. A blank entry date is treated as membership from January 2015. This sample has survivorship risk.</small>'
+    box.append(info)
+  }
+}
+
 async function run(strategy = active, silent = false, override) {
   const request = ++generation
+  let control
   try {
     const c = validate(strategy.c)
     const symbols = tickers(c)
-    const id = override?.id ?? c.market ?? sourceId
+    const id = indexed(c)
+      ? snapshot + '-' + c.universe
+      : (override?.id ??
+        c.market ??
+        (sourceId.startsWith(snapshot + '-') ? snapshot : sourceId))
     let data = override?.data ?? dataset
     let name = override?.name ?? sourceName
-    let series
-    if (id === snapshot) {
+    let series, indexData
+    if (indexed(c)) {
+      control = new AbortController()
+      loading = control
+      modal(
+        'Scanning ' + indexNames[c.universe],
+        '<p id="scanStatus">Loading historical membership…</p><progress id="scanProgress"></progress><p>Using adjusted daily prices from 2015. Only the first half of SPY sessions can generate signals. Missing members can bias the rankings.</p><button id="cancelScan">Cancel</button>',
+      )
+      $('cancelScan').onclick = close
+      indexData = await indexHistory(
+        c.universe,
+        (done, total) => {
+          if (request !== generation) return
+          $('scanProgress').max = total
+          $('scanProgress').value = done
+          $('scanStatus').textContent =
+            'Loading historical prices · ' + done + ' of ' + total + ' symbols'
+        },
+        control.signal,
+      )
+      name = indexNames[c.universe] + ' subset'
+    } else if (id === snapshot) {
       const go = $('modal').open && $('applyAssets')
       if (go) {
         $('content').inert = true
@@ -486,9 +696,9 @@ async function run(strategy = active, silent = false, override) {
       series = new Map([['SPY', data]])
     }
     if (request !== generation) return
-    const sample = align(series, symbols)
+    const sample = indexData ?? align(series, symbols)
     data = sample.benchmark
-    const next = portfolio(sample.assets, c),
+    const next = portfolio(sample.assets, c, indexData),
       base = simulate(data, c, true)
     if (
       ![next, base].every(
@@ -522,8 +732,13 @@ async function run(strategy = active, silent = false, override) {
       start: points[0].date,
       end: points.at(-1).date,
       count: points.length,
-      engine: 2,
-      coverage,
+      engine: 3,
+      coverage: indexData
+        ? {
+            available: indexData.symbols.length,
+            missing: indexData.absent.length,
+          }
+        : coverage,
       summary: summary(active.name, result, c),
       benchmark: summary('SPY', spy, c),
     }
@@ -535,12 +750,21 @@ async function run(strategy = active, silent = false, override) {
         ? 'Original demo'
         : sourceId === 'demo-v2'
           ? 'Synthetic data'
-          : sourceId === snapshot
-            ? 'US history · unverified'
-            : 'Unverified CSV'
-    $('basket').textContent = assetSummary(c)
+          : indexed(c)
+            ? name
+            : sourceId === snapshot
+              ? 'US history · unverified'
+              : 'Unverified CSV'
+    $('assets').innerHTML =
+      icon(indexed(c) ? 'sliders-horizontal' : 'plus') +
+      (indexed(c) ? 'Edit ranking' : 'Choose assets')
+    $('momentum').hidden = indexed(c)
+    $('basket').textContent =
+      assetSummary(c) +
+      (indexed(c) ? ' · ' + indexData.absent.length + ' unavailable' : '')
+    showLeaders(c, sample, next)
     $('sample').textContent =
-      sourceId === snapshot || sourceId === imported?.id
+      indexed(c) || sourceId === snapshot || sourceId === imported?.id
         ? 'Loaded ' +
           data[0].date +
           ' – ' +
@@ -567,19 +791,31 @@ async function run(strategy = active, silent = false, override) {
       'At the last development close · ' +
       dateLabel(last.date) +
       ' · Adjusted prices and fractional units'
-    const holdings = allocation(c).map(({ symbol, weight }, k) => {
-      const close = sample.assets[k][points.length - 1].close
-      const units = last.units[k],
-        value = units * close
-      return [
-        symbol,
-        weight + '%',
-        val(close),
-        units.toFixed(4),
-        usd(value),
-        ((value / last.equity) * 100).toFixed(2) + '%',
-      ]
-    })
+    const lastPicks = new Set(
+      next.selections.at(-1)?.leaders.map((row) => row.symbol),
+    )
+    const holdings = next.symbols
+      .map((symbol, k) => {
+        if (c.indicator === 'Rank' && !last.units[k]) return null
+        const weight =
+          c.indicator === 'Rank'
+            ? lastPicks.has(symbol)
+              ? (c.on / c.top).toFixed(2)
+              : 0
+            : allocation(c)[k].weight
+        const close = sample.assets[k][points.length - 1].close
+        const units = last.units[k],
+          value = units * close
+        return [
+          symbol,
+          weight + '%',
+          val(close),
+          units.toFixed(4),
+          usd(value),
+          ((value / last.equity) * 100).toFixed(2) + '%',
+        ]
+      })
+      .filter(Boolean)
     holdings.push([
       'Cash',
       '—',
@@ -591,7 +827,7 @@ async function run(strategy = active, silent = false, override) {
     $('positions').innerHTML = rows(
       [
         'Asset',
-        'Base weight',
+        c.indicator === 'Rank' ? 'Last target' : 'Base weight',
         'Close · USD',
         'Units',
         'Value',
@@ -617,8 +853,19 @@ async function run(strategy = active, silent = false, override) {
       toast('Storage full. This run is available for this session only.')
     }
   } catch (error) {
-    if (request === generation) report(error)
+    if (request === generation) {
+      if (control && $('modal').open) {
+        $('scanStatus').textContent = 'Scan stopped'
+        $('scanProgress').hidden = true
+        $('cancelScan').textContent = 'Close'
+      }
+      report(error)
+    }
   } finally {
+    if (control) {
+      control.abort()
+      if (loading === control) loading = undefined
+    }
     const go = $('applyAssets')
     if (go && request === generation) {
       $('content').inert = false
@@ -631,14 +878,24 @@ function parameters(c) {
   return {
     Assets: assetSummary(c),
     Signal:
-      c.indicator === 'Always'
-        ? 'Fixed allocation'
-        : c.days +
-          '-session ' +
-          (c.indicator === 'Momentum' ? 'momentum' : 'SMA'),
+      c.indicator === 'Rank'
+        ? 'Top ' + c.top + ' · ' + c.days + ' sessions'
+        : c.indicator === 'Always'
+          ? 'Fixed allocation'
+          : c.days +
+            '-session ' +
+            (c.indicator === 'Momentum' ? 'momentum' : 'SMA'),
     Rebalance: c.frequency,
-    'Exposure per asset':
-      c.on + '%' + (c.indicator === 'Always' ? '' : ' / ' + c.off + '%'),
+    ...(c.indicator === 'Rank'
+      ? {
+          Invested: c.on + '%',
+          Skip: c.skip + ' sessions',
+          'Positive only': c.positive ? 'Yes' : 'No',
+        }
+      : {
+          'Exposure per asset':
+            c.on + '%' + (c.indicator === 'Always' ? '' : ' / ' + c.off + '%'),
+        }),
     'Initial capital': usd(c.capital),
     'Cost per side': c.cost + ' bps',
     Execution: c.indicator === 'Always' ? 'Session open' : 'Next open',
@@ -823,9 +1080,7 @@ $('export').onclick = () => {
         'portfolio.csv',
         [
           'source,date,equity,spy,drawdown,cash,' +
-            tickers(active.c)
-              .map((s) => s + '_units')
-              .join(','),
+            result.symbols.map((s) => s + '_units').join(','),
           ...result.points.map((p, i) =>
             [
               sourceId,
@@ -854,7 +1109,7 @@ $('export').onclick = () => {
 $('help').onclick = () =>
   modal(
     'Workspace guide',
-    '<p>Choose a strategy to run it. Use Strategy builder to change rules and save your own versions. Compare shows the latest runs on the current dataset.</p><p>Hover or use arrow keys on the chart. Click a legend item to isolate one series. The time buttons zoom the chart only.</p><p>Choose assets loads historical prices. Demo prices are synthetic. Analysis uses only the first half of the shared sample. Saved versions and run history stay in this browser.</p><button data-page="data">Manage data →</button>',
+    '<p>Top performers ranks a list at each rebalance. Select an index, your tickers or the sector ETF shortcut. Review eligible names under All ranks.</p><p>Choose a strategy to run it. Use Strategy builder to change rules and save your own versions. Compare shows the latest runs on the current dataset.</p><p>Hover or use arrow keys on the chart. Click a legend item to isolate one series. The time buttons zoom the chart only.</p><p>Choose assets loads historical prices. Demo prices are synthetic. Analysis uses only the first half of the shared sample. Saved versions and run history stay in this browser.</p><button data-page="data">Manage data →</button>',
   )
 function edit(strategy) {
   draft = { ...strategy }
@@ -885,17 +1140,23 @@ function builder() {
     '<button id="import" data-i="file-up">Import rules</button><button id="rules" data-i="file-down">Export rules</button>',
     `<div class="split"><article><form id="editor">
  <h2>Trading rules</h2>
- <div class="builderAssets"><h3 id="weights"></h3><small id="marketLabel"></small><div class="actions"><button type="button" id="editAssets" data-i="plus">Choose assets</button><button type="button" id="localAssets">From CSV</button></div></div>
+ <div id="candidateList" class="builderAssets"><h3 id="weights"></h3><small id="marketLabel"></small><div class="actions"><button type="button" id="editAssets" data-i="plus">Choose assets</button><button type="button" id="localAssets">From CSV</button></div></div>
  <label>Strategy name<input name="label" required maxlength="48"></label>
- <div class="pair"><label>Signal<select name="indicator"><option value="SMA">Close above SMA</option><option value="Momentum">Positive momentum</option><option value="Always">Fixed allocation</option></select></label>
+ <div class="pair"><label>Signal<select name="indicator"><option value="SMA">Close above SMA</option><option value="Rank">Top performers</option><option value="Momentum">Positive momentum</option><option value="Always">Fixed allocation</option></select></label>
  ${num('days', 'Lookback · sessions', 1, 500)}</div>
+ <div id="rankOptions" hidden>
+ <label>Rank within<select name="universe"><option value="NDX">Nasdaq-100 · available members</option><option value="SP500">S&amp;P 500 · available members</option><option value="custom">Selected tickers</option></select></label>
+ <div class="pair">${num('top', 'Top performers', 1, 500)}${num('skip', 'Skip recent sessions', 0, 252)}</div>
+ <label>Return filter<select name="filter"><option value="positive">Only positive returns</option><option value="any">Include negative returns</option></select></label>
+ <small id="sampleNote"></small></div>
  <div class="pair">${num('on', 'Invested · %', 0, 100)}${num('off', 'Otherwise · %', 0, 100)}</div>
  <label>Rebalance<select name="frequency"><option>Monthly</option><option>Weekly</option><option>Daily</option></select></label>
  <div class="pair">${num('capital', 'Capital · USD', 1, 10000000000)}${num('cost', 'Cost per side · bps', 0, 500)}</div>
  <p role="alert" id="error"></p>
  <div class="actions" style="margin-top:18px"><button id="save" type="button" data-i="bookmark">Save as new</button><button class="primary" data-i="play">Run backtest</button></div>
  </form></article><div><article><h2>Rule preview</h2><p id="preview"></p><small>Fractional units · Pretax · Cash earns 0%. Includes fees on both purchases and sales. No forced sale at the end.</small></article>
- <article><h2>Sentence builder</h2><p>Use “each asset” for a portfolio. Choose daily, weekly or monthly.</p>
+ <article id="rankingGuide" hidden><h2>How ranking works</h2><p>Each rebalance compares adjusted returns ending at the prior close, less any skipped sessions. Orders fill at the next open. A ticker needs a full price window. Ties go alphabetically.</p><p>Choose 21 sessions for roughly one month, 63 for a quarter, 126 for six months or 252 for a year. For 12–1 momentum, use 231 sessions and skip 21.</p><button type="button" id="sectors">Use 9 US sector ETFs</button></article>
+ <article id="sentencePanel"><h2>Sentence builder</h2><p>Use “each asset” for a portfolio. Choose daily, weekly or monthly.</p>
  <label>Rule<textarea rows="4" id="sentence">If each asset above 100 day SMA invest 100% else 0% monthly</textarea></label>
  <button id="translate">Apply to editor</button></article></div></div>`,
   )
@@ -903,10 +1164,20 @@ function builder() {
     field = (k) => form.elements.namedItem(k)
   let assets = allocation(current.c),
     market = current.c.market
+  const isRank = () => field('indicator').value === 'Rank'
+  const useIndex = () => isRank() && field('universe').value !== 'custom'
   const config = () =>
     validate({
-      assets,
-      market,
+      assets: useIndex() ? undefined : assets,
+      market: useIndex() ? snapshot : market,
+      ...(isRank()
+        ? {
+            universe: field('universe').value,
+            top: field('top').valueAsNumber,
+            skip: field('skip').valueAsNumber,
+            positive: field('filter').value === 'positive',
+          }
+        : {}),
       ...Object.fromEntries(
         Object.entries(example).map(([k, v]) => [
           k,
@@ -916,15 +1187,47 @@ function builder() {
     })
   function selectAssets(next) {
     assets = next.assets
+    if (isRank() && field('top').valueAsNumber >= assets.length)
+      field('top').value = Math.max(1, assets.length - 1)
     market = next.market
     update()
   }
-  $('editAssets').onclick = () => picker({ ...current.c, assets }, selectAssets)
+  const pick = (local) =>
+    picker(
+      {
+        ...current.c,
+        assets,
+        indicator: field('indicator').value,
+        universe: 'custom',
+      },
+      selectAssets,
+      local,
+    )
+  $('editAssets').onclick = () => pick(false)
+  $('sectors').onclick = () => {
+    assets = sectors
+    market = snapshot
+    field('universe').value = 'custom'
+    field('top').value = 3
+    update()
+  }
   $('localAssets').hidden = !imported
-  $('localAssets').onclick = () =>
-    picker({ ...current.c, assets }, selectAssets, true)
+  $('localAssets').onclick = () => pick(true)
   function update() {
-    $('weights').textContent = assetSummary({ assets })
+    const rank = isRank()
+    $('rankOptions').hidden = $('rankingGuide').hidden = !rank
+    $('sentencePanel').hidden = rank
+    $('candidateList').hidden = useIndex()
+    field('off').parentElement.hidden = rank
+    field('top').disabled = field('skip').disabled = !rank
+    $('sampleNote').textContent = useIndex()
+      ? '2015–2020 development sample · Historical membership is approximate. Missing former members can bias results. The first scan downloads ' +
+        (field('universe').value === 'NDX' ? '125' : '504') +
+        ' price files.'
+      : 'Only selected symbols compete. SPY is a benchmark unless you also select it.'
+    $('weights').textContent = rank
+      ? tickers({ assets }).join(' · ')
+      : assetSummary({ assets })
     $('marketLabel').textContent =
       (market ?? sourceId) === snapshot
         ? 'US historical prices · SPY benchmark'
@@ -932,7 +1235,9 @@ function builder() {
           ? 'Imported CSV'
           : sourceName
     const fixed = field('indicator').value === 'Always'
-    field('days').disabled = field('off').disabled = fixed
+    field('days').disabled = fixed
+    field('off').disabled = fixed || rank
+    if (rank) field('off').value = 0
     if (fixed) {
       if (!field('days').validity.valid) field('days').value = 100
       if (!field('off').validity.valid) field('off').value = 0
@@ -940,6 +1245,27 @@ function builder() {
     $('error').textContent = ''
     try {
       const c = config()
+      if (rank) {
+        $('preview').textContent =
+          'Every ' +
+          { Weekly: 'week', Monthly: 'month', Daily: 'session' }[c.frequency] +
+          ', rank ' +
+          (useIndex()
+            ? indexNames[c.universe] + ' candidates'
+            : assets.length + ' tickers') +
+          ' by their ' +
+          c.days +
+          '-session return' +
+          (c.skip ? ', skipping the latest ' + c.skip + ' sessions' : '') +
+          '. Buy up to ' +
+          c.top +
+          ' leaders' +
+          (c.positive ? ' with positive returns' : '') +
+          ' at ' +
+          (c.on / c.top).toFixed(2) +
+          '% each. Leave unfilled slots and unused capital in cash.'
+        return
+      }
       const condition =
         c.indicator === 'SMA'
           ? 'the previous close exceeds its ' + c.days + '-session average'
@@ -959,16 +1285,35 @@ function builder() {
         ' Rebalance ' +
         c.frequency.toLowerCase() +
         ' at the first available open. Keep the rest in cash.'
-    } catch {
-      $('preview').textContent = 'Enter valid values to preview the rule.'
+    } catch (e) {
+      $('preview').textContent = e.message
     }
   }
   function fill(c) {
     for (const k in example) field(k).value = c[k]
+    field('universe').value =
+      c.universe ?? (assets.length > 1 ? 'custom' : 'NDX')
+    field('top').value =
+      c.top ?? (assets.length > 1 ? Math.min(3, assets.length - 1) : 10)
+    field('skip').value = c.skip ?? 0
+    field('filter').value = c.positive === false ? 'any' : 'positive'
     update()
   }
   field('label').value = current.name
-  form.oninput = update
+  form.oninput = (e) => {
+    if (e.target === field('universe')) {
+      if (field('universe').value === 'custom')
+        field('top').value = Math.max(1, Math.min(3, assets.length - 1))
+      else field('top').value = 10
+    }
+    if (
+      e.target === field('indicator') &&
+      isRank() &&
+      presets.some((p) => p.name === field('label').value)
+    )
+      field('label').value = 'Momentum rotation'
+    update()
+  }
   fill(current.c)
   function strategy() {
     const name = field('label').value.trim()
@@ -1209,7 +1554,9 @@ function manager() {
         ['Symbol', 'First session', 'Last session', 'Rows'],
         coverage.map((v) => [v.symbol, v.first, v.last, v.count]),
       ) +
-      '<p>Common history · ' +
+      (indexed(active.c)
+        ? '<p>SPY calendar for index ranking · '
+        : '<p>Common history · ') +
       dataset[0].date +
       ' to ' +
       dataset.at(-1).date +
@@ -1222,7 +1569,8 @@ function manager() {
       '<div class="split"><article><h2>Import your own prices</h2><p>Upload a CSV with header <code>symbol,date,open,close</code> including SPY and each ticker. Use uppercase symbols, ascending ISO dates per asset and split- and dividend-adjusted USD prices. Minimum eight shared sessions. A SPY-only file can omit symbol. Maximum 50 MB.</p><button id="csv" data-i="file-up">Import CSV</button></article>' +
       '<article><h2>Simulated examples</h2><p>Return to a SPY-only test with simulated weekday prices.</p><div class="actions"><button id="demo">2025 demo</button><button id="original">Original demo</button></div></article></div>',
   )
-  $('market').onclick = () => picker(active.c)
+  $('market').onclick = () =>
+    indexed(active.c) ? edit(active) : picker(active.c)
   $('csv').onclick = () =>
     upload('.csv', async (text) => {
       const series = parseBasket(text)
@@ -1237,6 +1585,10 @@ function manager() {
           Array.from(new Uint8Array(hash), (v) =>
             v.toString(16).padStart(2, '0'),
           ).join(''),
+      }
+      if (indexed(active.c)) {
+        picker(example, null, true)
+        return
       }
       if (active.c.market === imported.id) return run(active)
       if (series.size === 1)
@@ -1303,4 +1655,7 @@ async function start() {
   $('sidebar').inert = false
   $('work').inert = false
 }
-start()
+start().then(() => {
+  if (new URLSearchParams(location.search).get('strategy') === 'leaders')
+    $('momentum').click()
+})

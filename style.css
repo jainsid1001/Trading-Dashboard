@@ -1118,3 +1118,72 @@ a {
     max-height: 125px;
   }
 }
+#momentum {
+  padding: 7px 10px;
+}
+#leaders .row {
+  flex-wrap: wrap;
+}
+.leaderBar {
+  margin: 12px 0;
+}
+.leaderBar label {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  margin: 0;
+}
+#rotation {
+  margin: 0;
+  width: auto;
+  padding: 7px;
+}
+#rankTable .scroll {
+  max-height: 295px;
+  margin: 4px 0 13px;
+}
+#rankTable td,
+#rankTable th {
+  padding-block: 9px;
+}
+#rankTable td:first-child {
+  color: var(--dim);
+  width: 10%;
+}
+#rankTable td:nth-child(2),
+#rankTable th:nth-child(2) {
+  text-align: left;
+}
+#leaders summary,
+#sampleNote {
+  color: var(--amber);
+}
+#scanProgress {
+  width: 100%;
+  accent-color: var(--mint);
+}
+#rankingGuide p,
+#sampleNote {
+  line-height: 1.55;
+}
+#weights {
+  overflow-wrap: anywhere;
+}
+#leaders details {
+  margin-bottom: 0;
+}
+@media (max-width: 640px) {
+  .leaderBar {
+    gap: 4px;
+  }
+  .leaderBar .push {
+    margin-left: 0;
+  }
+  #rankTable table {
+    font-size: 12px;
+  }
+  #rankTable td,
+  #rankTable th {
+    padding-inline: 4px;
+  }
+}

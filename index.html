@@ -12,7 +12,7 @@
       type="font/woff2"
       crossorigin
     />
-    <link rel="stylesheet" href="style.css?v=3" />
+    <link rel="stylesheet" href="style.css?v=4" />
   </head>
   <body>
     <button id="shade" aria-label="Close sidebar"></button>
@@ -98,10 +98,13 @@
           </div>
           <div class="row universe">
             <button id="assets" data-i="plus">Choose assets</button
+            ><button id="momentum" data-i="chart-no-axes-combined">
+              Top performers</button
             ><span id="basket"></span
             ><button id="sample" class="quiet push" data-page="data"></button>
           </div>
           <div id="metrics"></div>
+          <article id="leaders" hidden></article>
           <article id="graph">
             <div class="row tools">
               <h2 id="chartTitle">Portfolio growth</h2>
@@ -202,6 +205,6 @@
       <p role="alert" id="alert"></p>
     </dialog>
     <div id="toast" role="status" hidden></div>
-    <script type="module" src="app.mjs?v=3"></script>
+    <script type="module" src="app.mjs?v=4"></script>
   </body>
 </html>

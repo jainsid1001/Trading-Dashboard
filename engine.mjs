@@ -10,7 +10,7 @@ export const example = {
 export function validate(c) {
   allocation(c)
   if (
-    !['SMA', 'Momentum', 'Always'].includes(c.indicator) ||
+    !['SMA', 'Momentum', 'Always', 'Rank'].includes(c.indicator) ||
     !['Daily', 'Weekly', 'Monthly'].includes(c.frequency)
   )
     throw Error('Unsupported rule or schedule')
@@ -23,6 +23,23 @@ export function validate(c) {
   ])
     if (!Number.isInteger(c[key]) || c[key] < min || c[key] > max)
       throw Error(key + ' must be an integer from ' + min + ' to ' + max)
+  if (c.indicator === 'Rank') {
+    if (!['custom', 'NDX', 'SP500'].includes(c.universe))
+      throw Error('Choose a ranking universe.')
+    const n =
+      c.universe === 'custom'
+        ? allocation(c).length
+        : c.universe === 'NDX'
+          ? 100
+          : 500
+    if (n < 2) throw Error('Choose two or more tickers to rank.')
+    if (!Number.isInteger(c.top) || c.top < 1 || c.top >= n)
+      throw Error('Choose between 1 and ' + (n - 1) + ' winners.')
+    if (!Number.isInteger(c.skip) || c.skip < 0 || c.skip > 252)
+      throw Error('Skip must be 0–252 sessions.')
+    if (typeof c.positive !== 'boolean' || c.on === 0)
+      throw Error('Choose the return filter and a positive exposure.')
+  }
   return c
 }
 export function interpret(s) {
@@ -82,6 +99,8 @@ function period(date, f) {
 }
 export function simulate(data, c, benchmark = false) {
   validate(c)
+  if (c.indicator === 'Rank' && !benchmark)
+    throw Error('Use portfolio to compare multiple symbols.')
   const fee = c.cost / 10000,
     trades = [],
     points = []
@@ -202,11 +221,40 @@ export function allocation(c) {
   return a
 }
 
+// i is an execution session. Only previous closes and prior membership can rank.
+export function rankAt(series, symbols, c, i) {
+  const end = i - 1 - c.skip,
+    start = end - c.days
+  if (start < 0) throw Error('Insufficient momentum history')
+  const ranked = []
+  for (let k = 0; k < symbols.length; k++) {
+    const data = series[k]
+    if (!data[i - 1] || data[i - 1].eligible === false) continue
+    if (!data[start] || !data[end] || data[i - 1].streak < c.days + c.skip + 1)
+      continue
+    const score = data[end].close / data[start].close - 1
+    ranked.push({ symbol: symbols[k], k, score })
+  }
+  ranked.sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1))
+  const leaders = ranked
+    .slice(0, c.top)
+    .filter((row) => !c.positive || row.score > 0)
+  return { ranked, leaders }
+}
+
 // Each asset independently switches between its on/off fraction of its own sleeve.
 // Solve for total equity after simultaneous trading costs before setting targets.
-export function portfolio(series, c) {
+export function portfolio(series, c, indexSample) {
   validate(c)
-  const sleeves = allocation(c)
+  const ranked = c.indicator === 'Rank'
+  if (ranked && c.universe !== 'custom' && !indexSample)
+    throw Error('Historical members are required.')
+  const sleeves = indexSample
+    ? indexSample.symbols.map((symbol) => ({ symbol }))
+    : allocation(c)
+  const symbols = sleeves.map((a) => a.symbol)
+  const calendar = indexSample?.benchmark ?? series[0]
+  const selections = []
   if (series.length !== sleeves.length)
     throw Error('Price series do not match the selected assets.')
   const fee = c.cost / 10000,
@@ -217,27 +265,67 @@ export function portfolio(series, c) {
     peak = cash,
     worst = 0,
     fees = 0
-  const limit = Math.floor(series[0].length / 2)
+  const limit = Math.floor(calendar.length / 2)
   for (let i = 0; i < limit; i++) {
-    const { date } = series[0][i]
+    const { date } = calendar[i]
+    if (indexSample)
+      for (let k = 0; k < units.length; k++) {
+        if (units[k] && !series[k][i])
+          throw Error(
+            'Missing price for holding ' +
+              symbols[k] +
+              ' on ' +
+              date +
+              '. Cannot value the portfolio.',
+          )
+      }
     const rebalance =
       !i ||
-      period(date, c.frequency) !== period(series[0][i - 1].date, c.frequency)
-    if (rebalance && (c.indicator === 'Always' || i > c.days)) {
-      const weights = sleeves.map(({ weight }, k) => {
-        const data = series[k]
-        let exposure = c.on
-        if (c.indicator !== 'Always') {
-          const ref =
-            c.indicator === 'Momentum'
-              ? data[i - 1 - c.days].close
-              : data.slice(i - c.days, i).reduce((sum, p) => sum + p.close, 0) /
-                c.days
-          if (data[i - 1].close <= ref) exposure = c.off
+      period(date, c.frequency) !== period(calendar[i - 1].date, c.frequency)
+    if (
+      rebalance &&
+      (c.indicator === 'Always' || i > c.days + (ranked ? c.skip : 0))
+    ) {
+      let weights
+      if (ranked) {
+        const { ranked: table, leaders } = rankAt(series, symbols, c, i)
+        weights = Array(symbols.length).fill(0)
+        for (const { k } of leaders) {
+          if (!series[k][i])
+            throw Error(
+              'No execution price for ' +
+                symbols[k] +
+                ' on ' +
+                date +
+                '. Ranking cannot be filled.',
+            )
+          weights[k] = c.on / (100 * c.top)
         }
-        return (weight * exposure) / 10000
-      })
-      const values = units.map((u, k) => u * series[k][i].open)
+        selections.push({
+          i,
+          date,
+          signal: calendar[i - 1].date,
+          from: calendar[i - 1 - c.skip - c.days].date,
+          to: calendar[i - 1 - c.skip].date,
+          count: table.length,
+          leaders,
+        })
+      } else
+        weights = sleeves.map(({ weight }, k) => {
+          const data = series[k]
+          let exposure = c.on
+          if (c.indicator !== 'Always') {
+            const ref =
+              c.indicator === 'Momentum'
+                ? data[i - 1 - c.days].close
+                : data
+                    .slice(i - c.days, i)
+                    .reduce((sum, p) => sum + p.close, 0) / c.days
+            if (data[i - 1].close <= ref) exposure = c.off
+          }
+          return (weight * exposure) / 10000
+        })
+      const values = units.map((u, k) => (u ? u * series[k][i].open : 0))
       const before = values.reduce((v, x) => v + x, cash)
       let net = before
       // Contraction factor <= 0.05, even at the highest allowed fee.
@@ -262,17 +350,26 @@ export function portfolio(series, c) {
         throw Error('Rebalance would require borrowing.')
       if (cash < 0) cash = 0
     }
-    const equity = units.reduce((v, u, k) => v + u * series[k][i].close, cash)
+    const equity = units.reduce(
+      (v, u, k) => (u ? v + u * series[k][i].close : v),
+      cash,
+    )
     peak = Math.max(peak, equity)
     const drawdown = equity / peak - 1
     worst = Math.min(worst, drawdown)
     points.push({ date, equity, drawdown, cash, units: [...units] })
   }
+  if (ranked && !selections.length)
+    throw Error(
+      'No rebalance after warm-up. Shorten the lookback or skip, or use more history.',
+    )
   const end = points.at(-1).equity,
     years =
       (Date.parse(points.at(-1).date) - Date.parse(points[0].date) + 86400000) /
       31557600000
   return {
+    selections,
+    symbols,
     points,
     trades,
     end,
